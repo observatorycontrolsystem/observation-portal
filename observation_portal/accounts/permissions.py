@@ -1,6 +1,6 @@
 from rest_framework.permissions import BasePermission, SAFE_METHODS, IsAuthenticated
 
-from observation_portal.proposals.models import Membership, ProposalInvite
+from observation_portal.proposals.models import Membership, Proposal, ProposalInvite
 
 
 class IsAdminOrReadOnly(BasePermission):
@@ -46,3 +46,25 @@ class IsPrincipleInvestigatorOfAnyProposal(IsAuthenticated):
 
     def has_permission(self, request, view):
         return bool(request.user and request.user.is_authenticated and request.user.membership_set.filter(role=Membership.PI).exists())
+
+
+class IsSCAAdminWithPermission(IsAuthenticated):
+    """The user is the admin of the Science Collaboration Allocation of the associated object's proposal, and that
+    Science Collaboration Allocation has been given sca_permission"""
+    sca_permission = None
+
+    def has_object_permission(self, request, view, obj):
+        sca = (obj if isinstance(obj, Proposal) else obj.proposal).sca
+        return sca.admin_id == request.user.id and getattr(sca, self.sca_permission)
+
+
+class CanModifySCAProposalDetails(IsSCAAdminWithPermission):
+    sca_permission = 'can_modify_proposal_details'
+
+
+class CanModifySCAMemberships(IsSCAAdminWithPermission):
+    sca_permission = 'can_modify_memberships'
+
+
+class CanModifySCATimeAllocations(IsSCAAdminWithPermission):
+    sca_permission = 'can_modify_time_allocations'

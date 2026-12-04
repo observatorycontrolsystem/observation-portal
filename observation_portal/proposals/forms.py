@@ -2,7 +2,6 @@ from django import forms
 from django.forms.widgets import SelectMultiple
 
 from observation_portal.common.configdb import configdb
-from observation_portal.requestgroups.models import RequestGroup
 from observation_portal.proposals.models import TimeAllocation, CollaborationAllocation
 
 
@@ -39,17 +38,8 @@ class TimeAllocationForm(forms.ModelForm):
         semester_changed = cleaned_data.get('semester') != self.instance.semester
         if instrument_types_changed or semester_changed:
             # instrument_type has changed. We should block this if the old instrument_type was in use
-            requestgroups = RequestGroup.objects.filter(proposal=self.instance.proposal).prefetch_related(
-                'requests', 'requests__windows', 'requests__configurations'
-            )
-            for requestgroup in requestgroups:
-                if requestgroup.observation_type not in RequestGroup.NON_SCHEDULED_TYPES:
-                    for request in requestgroup.requests.all():
-                        for tak in request.time_allocation_keys:
-                            if (tak.instrument_type in self.instance.instrument_types and
-                                    tak.semester == self.instance.semester.id):
-                                if tak.instrument_type not in cleaned_data.get('instrument_types') or semester_changed:
-                                    raise forms.ValidationError("Cannot change TimeAllocation's instrument_type/semester when it is in use")
+            if self.instance.change_affects_requests(cleaned_data.get('semester'), cleaned_data.get('instrument_types')):
+                raise forms.ValidationError("Cannot change TimeAllocation's instrument_type/semester when it is in use")
             # or if one of the new instrument types are in use already in the same semester/proposal
             tas_count = TimeAllocation.objects.exclude(id=self.instance.id).filter(proposal=self.instance.proposal, semester=cleaned_data.get('semester'),
                                                       instrument_types__overlap=cleaned_data.get('instrument_types')).count()
@@ -73,14 +63,7 @@ class TimeAllocationFormSet(forms.models.BaseInlineFormSet):
                     if it in instrument_types_by_semester[semester]:
                         raise forms.ValidationError(f"Multiple TimeAllocations have instrument_type {it} set for the same semester. The combination of semester, proposal and instrument_type must be unique")
                     instrument_types_by_semester[semester].add(it)
-            if form.cleaned_data and form.cleaned_data.get('DELETE'):
-                requestgroups = RequestGroup.objects.filter(proposal=form.cleaned_data.get('proposal')).prefetch_related(
-                    'requests', 'requests__windows', 'requests__configurations'
-                )
-                for requestgroup in requestgroups:
-                    if requestgroup.observation_type not in RequestGroup.NON_SCHEDULED_TYPES:
-                        for request in requestgroup.requests.all():
-                            for tak in request.time_allocation_keys:
-                                if (tak.instrument_type in form.cleaned_data.get('instrument_types') and
-                                        tak.semester == form.cleaned_data.get('semester').id):
-                                    raise forms.ValidationError('Cannot delete TimeAllocation when it is in use')
+            if form.cleaned_data and form.cleaned_data.get('DELETE') and form.instance.pk:
+                # Deleting is the same as changing it to have no instrument types
+                if form.instance.change_affects_requests(form.instance.semester, []):
+                    raise forms.ValidationError('Cannot delete TimeAllocation when it is in use')

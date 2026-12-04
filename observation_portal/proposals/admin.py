@@ -49,7 +49,7 @@ class CollaborationAllocationAdminInline(admin.TabularInline):
 
 
 class ScienceCollaborationAllocationAdmin(admin.ModelAdmin):
-    list_display = ('id', 'name')
+    list_display = ('id', 'name', 'can_modify_proposal_details', 'can_modify_memberships', 'can_modify_time_allocations')
     raw_id_fields = ['admin']
     inlines = [CollaborationAllocationAdminInline]
 
@@ -407,6 +407,19 @@ class TimeAllocationAdmin(SimpleHistoryAdmin):
     autocomplete_fields = ['semester', 'proposal']
 
     form = TimeAllocationForm
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj:
+            return self.readonly_fields + ('proposal',)
+        return self.readonly_fields
+
+    def get_deleted_objects(self, objs, request):
+        # Listing time allocations as protected makes the delete view and the delete selected action refuse to delete them
+        deleted_objects, model_count, perms_needed, protected = super().get_deleted_objects(objs, request)
+        for time_allocation in objs:
+            if time_allocation.change_affects_requests(time_allocation.semester, []):
+                protected.append(f'{time_allocation} is in use by requests')
+        return deleted_objects, model_count, perms_needed, protected
 
 admin.site.register(Semester, SemesterAdmin)
 admin.site.register(ScienceCollaborationAllocation, ScienceCollaborationAllocationAdmin)
