@@ -17,7 +17,7 @@ from rest_framework import status
 
 from observation_portal.accounts.test_utils import blend_user
 from observation_portal.accounts.models import Profile
-from observation_portal.proposals.models import Proposal, Membership, TimeAllocation, Semester
+from observation_portal.proposals.models import Proposal, Membership, TimeAllocation, Semester, ScienceCollaborationAllocation
 
 
 class TestAPIQuota(TestCase):
@@ -157,6 +157,25 @@ class TestProfileAPI(APITestCase):
         self.client.logout()
         response = self.client.get(reverse('api:profile'))
         self.assertEqual(response.status_code, 403)
+
+    def test_get_sca_admin_permissions(self):
+        mixer.blend(
+            ScienceCollaborationAllocation, admin=self.user, can_modify_proposal_details=True,
+            can_modify_memberships=False, can_modify_time_allocations=True
+        )
+        response = self.client.get(reverse('api:profile'))
+        sca = response.json()['profile']['sciencecollaborationallocation']
+        self.assertTrue(sca['can_modify_proposal_details'])
+        self.assertFalse(sca['can_modify_memberships'])
+        self.assertTrue(sca['can_modify_time_allocations'])
+
+    def test_sca_permissions_default_to_false(self):
+        mixer.blend(ScienceCollaborationAllocation, admin=self.user)
+        response = self.client.get(reverse('api:profile'))
+        sca = response.json()['profile']['sciencecollaborationallocation']
+        self.assertFalse(sca['can_modify_proposal_details'])
+        self.assertFalse(sca['can_modify_memberships'])
+        self.assertFalse(sca['can_modify_time_allocations'])
 
     def test_update(self):
         good_data = copy.deepcopy(self.data)

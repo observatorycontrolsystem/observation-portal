@@ -1,14 +1,20 @@
 from rest_framework.test import APITestCase
+from rest_framework.authtoken.models import Token
 from mixer.backend.django import mixer
+from django.core import mail
 from django.urls import reverse
+from django_dramatiq.test import DramatiqTestCase
 from datetime import datetime, timedelta
 from django.utils import timezone
 import uuid
 
 from observation_portal.proposals.models import (
-    Proposal, Membership, Semester, ProposalNotification, ProposalInvite, TimeAllocation
+    Proposal, Membership, Semester, ProposalNotification, ProposalInvite, TimeAllocation,
+    ScienceCollaborationAllocation, CollaborationAllocation
 )
 from observation_portal.accounts.test_utils import blend_user
+from observation_portal.common.test_helpers import create_simple_requestgroup
+from observation_portal.requestgroups.models import Window
 
 
 class TestProposalApiList(APITestCase):
@@ -849,6 +855,20 @@ class TestProposalInviteCodeApi(APITestCase):
         self.proposal_invite.refresh_from_db()
         self.assertIsNotNone(self.proposal_invite.used)
 
+    def test_user_can_accept_principal_investigator_invitation(self):
+        pi_invite = ProposalInvite.objects.create(
+            proposal=self.proposal, role=Membership.PI, email='invitepi@example.com', time_limit=-1,
+            sent=timezone.now(), used=None
+        )
+        user = blend_user()
+        self.client.force_login(user)
+        response = self.client.post(reverse('api:invitation-codes-accept', kwargs={'code': pi_invite.code}))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('Principal Investigator', response.json()['message'])
+        membership = Membership.objects.get(proposal=self.proposal, user=user)
+        self.assertEqual(membership.role, Membership.PI)
+        self.assertEqual(membership.time_limit, -1)
+
     def test_used_invitation_cannot_be_accepted(self):
         self.client.force_login(blend_user())
         self.client.post(self.accept_url)
@@ -892,10 +912,14 @@ class TestMembershipDetailApi(APITestCase):
         self.cim_1 = mixer.blend(Membership, user=self.ci_user_1, role=Membership.CI, proposal=self.proposal)
         self.cim_2 = mixer.blend(Membership, user=self.ci_user_2, role=Membership.CI, proposal=self.proposal)
 
-    def test_patch_not_allowed(self):
+    def test_pi_cannot_patch_membership(self):
         self.client.force_login(self.pi_user)
-        response = self.client.patch(reverse('api:memberships-detail', kwargs={'pk': self.cim_1.id}))
-        self.assertEqual(response.status_code, 405)
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': self.cim_1.id}), data={'role': Membership.PI}
+        )
+        self.assertEqual(response.status_code, 403)
+        self.cim_1.refresh_from_db()
+        self.assertEqual(self.cim_1.role, Membership.CI)
 
     def test_put_not_allowed(self):
         self.client.force_login(self.pi_user)
@@ -1062,3 +1086,567 @@ class TestMembershipListApi(APITestCase):
         self.assertEqual(len(response.json()['results']), 2)
         for membership in response.json()['results']:
             self.assertEqual(membership['proposal'], self.first_proposal.id)
+
+
+class TestSCAAdminProposalAccessApi(APITestCase):
+    def setUp(self):
+        self.sca_admin = blend_user()
+        self.sca = mixer.blend(ScienceCollaborationAllocation, admin=self.sca_admin)
+        self.proposal = mixer.blend(Proposal, sca=self.sca)
+        self.other_proposal = mixer.blend(Proposal)
+        self.pim = mixer.blend(Membership, user=blend_user(), role=Membership.PI, proposal=self.proposal)
+        self.invite = mixer.blend(ProposalInvite, proposal=self.proposal, used=None)
+        self.client.force_login(self.sca_admin)
+
+    def test_sca_admin_sees_sca_proposals_without_permissions(self):
+        response = self.client.get(reverse('api:proposals-list'))
+        proposal_ids = [proposal['id'] for proposal in response.json()['results']]
+        self.assertEqual(proposal_ids, [self.proposal.id])
+        response = self.client.get(reverse('api:proposals-detail', kwargs={'pk': self.proposal.id}))
+        self.assertEqual(response.status_code, 200)
+
+    def test_sca_admin_cannot_see_proposals_of_other_scas(self):
+        response = self.client.get(reverse('api:proposals-detail', kwargs={'pk': self.other_proposal.id}))
+        self.assertEqual(response.status_code, 404)
+
+    def test_sca_admin_sees_memberships_of_sca_proposals(self):
+        response = self.client.get(reverse('api:memberships-list') + '?proposal=' + self.proposal.id)
+        membership_ids = [membership['id'] for membership in response.json()['results']]
+        self.assertEqual(membership_ids, [self.pim.id])
+
+    def test_sca_admin_sees_invitations_of_sca_proposals(self):
+        response = self.client.get(reverse('api:invitations-list'))
+        invite_ids = [invite['id'] for invite in response.json()['results']]
+        self.assertEqual(invite_ids, [self.invite.id])
+
+    def test_sca_admin_sees_time_allocations_of_sca_proposals(self):
+        time_allocation = mixer.blend(TimeAllocation, proposal=self.proposal, instrument_types=['1M0-SCICAM-SBIG'])
+        other_time_allocation = mixer.blend(TimeAllocation, proposal=self.other_proposal, instrument_types=['1M0-SCICAM-SBIG'])
+        response = self.client.get(reverse('api:timeallocations-list'))
+        time_allocation_ids = [ta['id'] for ta in response.json()['results']]
+        self.assertEqual(time_allocation_ids, [time_allocation.id])
+        response = self.client.get(reverse('api:timeallocations-detail', kwargs={'pk': time_allocation.id}))
+        self.assertEqual(response.status_code, 200)
+        response = self.client.get(reverse('api:timeallocations-detail', kwargs={'pk': other_time_allocation.id}))
+        self.assertEqual(response.status_code, 404)
+
+    def test_members_see_time_allocations_of_their_proposals(self):
+        time_allocation = mixer.blend(TimeAllocation, proposal=self.proposal, instrument_types=['1M0-SCICAM-SBIG'])
+        mixer.blend(TimeAllocation, proposal=self.other_proposal, instrument_types=['1M0-SCICAM-SBIG'])
+        self.client.force_login(self.pim.user)
+        response = self.client.get(reverse('api:timeallocations-list'))
+        time_allocation_ids = [ta['id'] for ta in response.json()['results']]
+        self.assertEqual(time_allocation_ids, [time_allocation.id])
+
+    def test_sca_admin_sees_tags_of_sca_proposals(self):
+        self.proposal.tags = ['supernovae']
+        self.proposal.save()
+        self.other_proposal.tags = ['exoplanets']
+        self.other_proposal.save()
+        response = self.client.get(reverse('api:proposals-tags'))
+        self.assertEqual(response.json(), ['supernovae'])
+
+    def test_sca_admin_can_enable_notifications_for_sca_proposals(self):
+        response = self.client.post(
+            reverse('api:proposals-notification', kwargs={'pk': self.proposal.id}), data={'enabled': True}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(ProposalNotification.objects.filter(proposal=self.proposal, user=self.sca_admin).exists())
+
+
+class TestSCAAdminProposalUpdateApi(APITestCase):
+    def setUp(self):
+        self.sca_admin = blend_user()
+        self.sca = mixer.blend(ScienceCollaborationAllocation, admin=self.sca_admin, can_modify_proposal_details=True)
+        self.proposal = mixer.blend(Proposal, sca=self.sca, active=False, notes='Admin only notes')
+        self.pi_user = blend_user()
+        mixer.blend(Membership, user=self.pi_user, role=Membership.PI, proposal=self.proposal)
+        self.url = reverse('api:proposals-detail', kwargs={'pk': self.proposal.id})
+        self.details = {
+            'title': 'New title', 'abstract': 'New abstract', 'tags': ['planets', 'student'], 'tac_rank': 3,
+            'tac_priority': 20
+        }
+
+    def test_sca_admin_can_update_proposal_details(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(self.url, data=self.details, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('notes', response.json())
+        self.proposal.refresh_from_db()
+        for field, value in self.details.items():
+            self.assertEqual(getattr(self.proposal, field), value)
+        self.assertEqual(self.proposal.history.latest().history_user, self.sca_admin)
+
+    def test_sca_admin_cannot_update_other_fields(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(self.url, data={'title': 'New title', 'active': True}, format='json')
+        self.assertContains(response, 'Only the fields', status_code=400)
+        self.proposal.refresh_from_db()
+        self.assertFalse(self.proposal.active)
+        self.assertNotEqual(self.proposal.title, 'New title')
+
+    def test_sca_admin_without_permission_cannot_update(self):
+        self.sca.can_modify_proposal_details = False
+        self.sca.save()
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(self.url, data=self.details, format='json')
+        self.assertEqual(response.status_code, 403)
+
+    def test_admin_of_other_sca_cannot_update(self):
+        other_sca_admin = blend_user()
+        mixer.blend(ScienceCollaborationAllocation, admin=other_sca_admin, can_modify_proposal_details=True)
+        self.client.force_login(other_sca_admin)
+        response = self.client.patch(self.url, data=self.details, format='json')
+        self.assertEqual(response.status_code, 404)
+
+    def test_pi_cannot_update(self):
+        self.client.force_login(self.pi_user)
+        response = self.client.patch(self.url, data=self.details, format='json')
+        self.assertEqual(response.status_code, 403)
+
+    def test_staff_can_update_any_field(self):
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': True}))
+        response = self.client.patch(self.url, data={'active': True, 'notes': 'New notes'}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.proposal.refresh_from_db()
+        self.assertTrue(self.proposal.active)
+        self.assertEqual(self.proposal.notes, 'New notes')
+
+    def test_staff_without_staff_view_cannot_update(self):
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': False}))
+        response = self.client.patch(self.url, data={'active': True}, format='json')
+        self.assertEqual(response.status_code, 404)
+        self.proposal.refresh_from_db()
+        self.assertFalse(self.proposal.active)
+
+    def test_put_not_allowed(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.put(self.url, data=self.details, format='json')
+        self.assertEqual(response.status_code, 405)
+
+
+class TestSCAAdminMembershipApi(APITestCase):
+    def setUp(self):
+        self.sca_admin = blend_user()
+        self.sca = mixer.blend(ScienceCollaborationAllocation, admin=self.sca_admin, can_modify_memberships=True)
+        self.proposal = mixer.blend(Proposal, sca=self.sca)
+        self.pi_user = blend_user()
+        self.ci_user = blend_user()
+        self.pim = mixer.blend(Membership, user=self.pi_user, role=Membership.PI, proposal=self.proposal, time_limit=-1)
+        self.cim = mixer.blend(Membership, user=self.ci_user, role=Membership.CI, proposal=self.proposal, time_limit=3600)
+        self.invite_url = reverse('api:proposals-invite', kwargs={'pk': self.proposal.id})
+
+    def test_sca_admin_can_invite_pi(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.post(self.invite_url, data={'emails': ['newpi@example.com'], 'role': Membership.PI})
+        self.assertContains(response, 'Principal Investigator(s) invited')
+        self.assertTrue(ProposalInvite.objects.filter(proposal=self.proposal, email='newpi@example.com', role=Membership.PI).exists())
+
+    def test_sca_admin_can_invite_themselves(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.post(self.invite_url, data={'emails': [self.sca_admin.email]})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(Membership.objects.filter(proposal=self.proposal, user=self.sca_admin, role=Membership.CI).exists())
+
+    def test_pi_can_invite_pi(self):
+        self.client.force_login(self.pi_user)
+        response = self.client.post(self.invite_url, data={'emails': ['newpi@example.com'], 'role': Membership.PI})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(ProposalInvite.objects.filter(proposal=self.proposal, email='newpi@example.com', role=Membership.PI).exists())
+
+    def test_invited_pi_cannot_have_time_limit(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.post(
+            self.invite_url, data={'emails': ['newpi@example.com'], 'role': Membership.PI, 'time_limit': 3600}
+        )
+        self.assertContains(response, 'Principal Investigators cannot have a time limit', status_code=400)
+
+    def test_sca_admin_without_permission_cannot_invite(self):
+        self.sca.can_modify_memberships = False
+        self.sca.save()
+        self.client.force_login(self.sca_admin)
+        response = self.client.post(self.invite_url, data={'emails': ['newci@example.com']})
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(ProposalInvite.objects.filter(email='newci@example.com').exists())
+
+    def test_sca_admin_can_remove_ci(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.delete(reverse('api:memberships-detail', kwargs={'pk': self.cim.id}))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Membership.objects.filter(pk=self.cim.id).exists())
+
+    def test_sca_admin_can_remove_pi_when_another_pi_remains(self):
+        mixer.blend(Membership, user=blend_user(), role=Membership.PI, proposal=self.proposal)
+        self.client.force_login(self.sca_admin)
+        response = self.client.delete(reverse('api:memberships-detail', kwargs={'pk': self.pim.id}))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Membership.objects.filter(pk=self.pim.id).exists())
+
+    def test_sca_admin_cannot_remove_only_pi(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.delete(reverse('api:memberships-detail', kwargs={'pk': self.pim.id}))
+        self.assertContains(response, 'only Principal Investigator', status_code=400)
+        self.assertTrue(Membership.objects.filter(pk=self.pim.id).exists())
+
+    def test_sca_admin_can_promote_ci_which_removes_time_limit(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': self.cim.id}), data={'role': Membership.PI}, format='json'
+        )
+        self.assertEqual(response.status_code, 200)
+        self.cim.refresh_from_db()
+        self.assertEqual(self.cim.role, Membership.PI)
+        self.assertEqual(self.cim.time_limit, -1)
+        self.assertEqual(self.cim.history.latest().history_user, self.sca_admin)
+
+    def test_sca_admin_can_demote_pi_when_another_pi_remains(self):
+        mixer.blend(Membership, user=blend_user(), role=Membership.PI, proposal=self.proposal)
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': self.pim.id}), data={'role': Membership.CI}, format='json'
+        )
+        self.assertEqual(response.status_code, 200)
+        self.pim.refresh_from_db()
+        self.assertEqual(self.pim.role, Membership.CI)
+
+    def test_sca_admin_cannot_demote_only_pi(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': self.pim.id}), data={'role': Membership.CI}, format='json'
+        )
+        self.assertContains(response, 'only Principal Investigator', status_code=400)
+        self.pim.refresh_from_db()
+        self.assertEqual(self.pim.role, Membership.PI)
+
+    def test_sca_admin_can_set_ci_time_limit(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': self.cim.id}), data={'time_limit': 7200}, format='json'
+        )
+        self.assertEqual(response.status_code, 200)
+        self.cim.refresh_from_db()
+        self.assertEqual(self.cim.time_limit, 7200)
+
+    def test_pi_cannot_have_time_limit(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': self.pim.id}), data={'time_limit': 7200}, format='json'
+        )
+        self.assertContains(response, 'Principal Investigators cannot have a time limit', status_code=400)
+
+    def test_sca_admin_cannot_change_other_fields(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': self.cim.id}), data={'user': blend_user().id}, format='json'
+        )
+        self.assertContains(response, 'Only the fields', status_code=400)
+        self.cim.refresh_from_db()
+        self.assertEqual(self.cim.user, self.ci_user)
+
+    def test_sca_admin_without_permission_cannot_change_or_remove_memberships(self):
+        self.sca.can_modify_memberships = False
+        self.sca.save()
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': self.cim.id}), data={'time_limit': 7200}, format='json'
+        )
+        self.assertEqual(response.status_code, 403)
+        response = self.client.delete(reverse('api:memberships-detail', kwargs={'pk': self.cim.id}))
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(Membership.objects.filter(pk=self.cim.id, time_limit=3600).exists())
+
+    def test_sca_admin_can_set_global_limit(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.post(
+            reverse('api:proposals-globallimit', kwargs={'pk': self.proposal.id}), data={'time_limit_hours': 3}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.cim.refresh_from_db()
+        self.assertEqual(self.cim.time_limit, 3 * 3600)
+
+    def test_sca_admin_can_delete_pending_invitation(self):
+        invite = mixer.blend(ProposalInvite, proposal=self.proposal, used=None)
+        self.client.force_login(self.sca_admin)
+        response = self.client.delete(reverse('api:invitations-detail', kwargs={'pk': invite.id}))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(ProposalInvite.objects.filter(pk=invite.id).exists())
+
+    def test_admin_of_other_sca_cannot_change_memberships(self):
+        other_sca_admin = blend_user()
+        mixer.blend(ScienceCollaborationAllocation, admin=other_sca_admin, can_modify_memberships=True)
+        self.client.force_login(other_sca_admin)
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': self.cim.id}), data={'time_limit': 7200}, format='json'
+        )
+        self.assertEqual(response.status_code, 404)
+        self.cim.refresh_from_db()
+        self.assertEqual(self.cim.time_limit, 3600)
+
+    def test_staff_without_staff_view_cannot_change_memberships(self):
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': False}))
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': self.cim.id}), data={'time_limit': 7200}, format='json'
+        )
+        self.assertEqual(response.status_code, 404)
+        self.cim.refresh_from_db()
+        self.assertEqual(self.cim.time_limit, 3600)
+
+    def test_sca_admin_cannot_create_membership(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.post(
+            reverse('api:memberships-list'),
+            data={'proposal': self.proposal.id, 'user': blend_user().id, 'role': Membership.CI}
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_staff_can_create_change_and_remove_memberships(self):
+        new_user = blend_user()
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': True}))
+        response = self.client.post(
+            reverse('api:memberships-list'),
+            data={'proposal': self.proposal.id, 'user': new_user.id, 'role': Membership.CI, 'time_limit': 3600}
+        )
+        self.assertEqual(response.status_code, 201)
+        membership = Membership.objects.get(proposal=self.proposal, user=new_user)
+        response = self.client.patch(
+            reverse('api:memberships-detail', kwargs={'pk': membership.id}), data={'time_limit': 7200}, format='json'
+        )
+        self.assertEqual(response.status_code, 200)
+        membership.refresh_from_db()
+        self.assertEqual(membership.time_limit, 7200)
+        response = self.client.delete(reverse('api:memberships-detail', kwargs={'pk': self.pim.id}))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Membership.objects.filter(pk=self.pim.id).exists())
+
+    def test_staff_cannot_change_proposal_or_user_of_membership(self):
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': True}))
+        for field, value in [('user', blend_user().id), ('proposal', mixer.blend(Proposal).id)]:
+            with self.subTest(field=field):
+                response = self.client.patch(
+                    reverse('api:memberships-detail', kwargs={'pk': self.cim.id}), data={field: value}, format='json'
+                )
+                self.assertContains(response, 'Only the fields', status_code=400)
+        self.cim.refresh_from_db()
+        self.assertEqual(self.cim.user, self.ci_user)
+        self.assertEqual(self.cim.proposal, self.proposal)
+
+
+class TestSCAAdminTimeAllocationApi(APITestCase):
+    def setUp(self):
+        self.sca_admin = blend_user()
+        self.sca = mixer.blend(ScienceCollaborationAllocation, admin=self.sca_admin, can_modify_time_allocations=True)
+        mixer.blend(CollaborationAllocation, sca=self.sca, telescope_name='1 meter', allocation=100)
+        self.proposal = mixer.blend(Proposal, sca=self.sca)
+        self.pi_user = blend_user()
+        mixer.blend(Membership, user=self.pi_user, role=Membership.PI, proposal=self.proposal)
+        now = timezone.now()
+        self.current_semester = mixer.blend(Semester, start=now - timedelta(days=30), end=now + timedelta(days=30))
+        self.past_semester = mixer.blend(Semester, start=now - timedelta(days=90), end=now - timedelta(days=31))
+        self.time_allocation = mixer.blend(
+            TimeAllocation, proposal=self.proposal, semester=self.current_semester, instrument_types=['1M0-SCICAM-SBIG'],
+            std_allocation=10, std_time_used=2, rr_allocation=0, tc_allocation=0, realtime_allocation=0
+        )
+        self.url = reverse('api:timeallocations-detail', kwargs={'pk': self.time_allocation.id})
+        self.allocations = {'std_allocation': 20, 'rr_allocation': 1.5, 'tc_allocation': 3, 'realtime_allocation': 4}
+
+    def test_sca_admin_can_update_allocations(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(self.url, data=self.allocations, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.time_allocation.refresh_from_db()
+        for field, value in self.allocations.items():
+            self.assertEqual(getattr(self.time_allocation, field), value)
+        self.assertEqual(self.time_allocation.history.latest().history_user, self.sca_admin)
+
+    def test_sca_admin_cannot_update_time_used(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(self.url, data={'std_time_used': 0}, format='json')
+        self.assertContains(response, 'Only the fields', status_code=400)
+        self.time_allocation.refresh_from_db()
+        self.assertEqual(self.time_allocation.std_time_used, 2)
+
+    def test_sca_admin_cannot_update_past_semester(self):
+        past_time_allocation = mixer.blend(
+            TimeAllocation, proposal=self.proposal, semester=self.past_semester, instrument_types=['1M0-SCICAM-SBIG']
+        )
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(
+            reverse('api:timeallocations-detail', kwargs={'pk': past_time_allocation.id}), data=self.allocations, format='json'
+        )
+        self.assertContains(response, 'current or future semesters', status_code=400)
+
+    def test_sca_admin_cannot_update_instrument_types_off_sca_telescopes(self):
+        off_sca_instrument_types = ['2M0-FLOYDS-SCICAM', '2M0-SCICAM-MUSCAT']
+        mixed_time_allocation = mixer.blend(
+            TimeAllocation, proposal=self.proposal, semester=self.current_semester,
+            instrument_types=['1M0-NRES-SCICAM'] + off_sca_instrument_types
+        )
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(
+            reverse('api:timeallocations-detail', kwargs={'pk': mixed_time_allocation.id}), data=self.allocations,
+            format='json'
+        )
+        self.assertContains(response, 'not on a telescope in the Collaboration Allocations', status_code=400)
+        # Every instrument type off the SCA's telescopes is listed, but not the one that is on them
+        error = response.json()['non_field_errors'][0]
+        for instrument_type in off_sca_instrument_types:
+            self.assertIn(instrument_type, error)
+        self.assertNotIn('1M0-NRES-SCICAM', error)
+
+    def test_change_with_token_authentication_is_recorded_for_the_user(self):
+        token, _ = Token.objects.get_or_create(user=self.sca_admin)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {token.key}')
+        response = self.client.patch(self.url, data=self.allocations, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.time_allocation.history.latest().history_user, self.sca_admin)
+
+    def test_admin_of_other_sca_cannot_update(self):
+        other_sca_admin = blend_user()
+        other_sca = mixer.blend(ScienceCollaborationAllocation, admin=other_sca_admin, can_modify_time_allocations=True)
+        mixer.blend(CollaborationAllocation, sca=other_sca, telescope_name='1 meter', allocation=100)
+        self.client.force_login(other_sca_admin)
+        response = self.client.patch(self.url, data=self.allocations, format='json')
+        self.assertEqual(response.status_code, 404)
+        self.time_allocation.refresh_from_db()
+        self.assertEqual(self.time_allocation.std_allocation, 10)
+
+    def test_staff_without_staff_view_cannot_update(self):
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': False}))
+        response = self.client.patch(self.url, data=self.allocations, format='json')
+        self.assertEqual(response.status_code, 404)
+        self.time_allocation.refresh_from_db()
+        self.assertEqual(self.time_allocation.std_allocation, 10)
+
+    def test_allocations_cannot_be_negative(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(self.url, data={'std_allocation': -1}, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    def test_sca_admin_without_permission_cannot_update(self):
+        self.sca.can_modify_time_allocations = False
+        self.sca.save()
+        self.client.force_login(self.sca_admin)
+        response = self.client.patch(self.url, data=self.allocations, format='json')
+        self.assertEqual(response.status_code, 403)
+
+    def test_pi_cannot_update(self):
+        self.client.force_login(self.pi_user)
+        response = self.client.patch(self.url, data=self.allocations, format='json')
+        self.assertEqual(response.status_code, 403)
+
+    def test_sca_admin_cannot_create_or_delete(self):
+        self.client.force_login(self.sca_admin)
+        response = self.client.post(
+            reverse('api:timeallocations-list'),
+            data={'proposal': self.proposal.id, 'semester': self.current_semester.id, 'instrument_types': ['1M0-NRES-SCICAM']},
+            format='json'
+        )
+        self.assertEqual(response.status_code, 403)
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(TimeAllocation.objects.filter(pk=self.time_allocation.id).exists())
+
+    def test_staff_can_create_update_and_delete(self):
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': True}))
+        response = self.client.post(
+            reverse('api:timeallocations-list'),
+            data={'proposal': self.proposal.id, 'semester': self.current_semester.id, 'instrument_types': ['1M0-NRES-SCICAM'], 'std_allocation': 5},
+            format='json'
+        )
+        self.assertEqual(response.status_code, 201)
+        created_id = response.json()['id']
+        response = self.client.patch(self.url, data={'std_time_used': 0}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.time_allocation.refresh_from_db()
+        self.assertEqual(self.time_allocation.std_time_used, 0)
+        response = self.client.delete(reverse('api:timeallocations-detail', kwargs={'pk': created_id}))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(TimeAllocation.objects.filter(pk=created_id).exists())
+
+    def test_staff_cannot_change_semester_or_instrument_types_of_time_allocation_in_use(self):
+        now = timezone.now()
+        window = mixer.blend(Window, start=now + timedelta(hours=10), end=now + timedelta(hours=12))
+        create_simple_requestgroup(self.pi_user, self.proposal, window=window, instrument_type='1M0-SCICAM-SBIG')
+        future_semester = mixer.blend(Semester, start=now + timedelta(days=31), end=now + timedelta(days=90))
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': True}))
+        for data in [{'semester': future_semester.id}, {'instrument_types': ['1M0-NRES-SCICAM']}]:
+            with self.subTest(data=data):
+                response = self.client.patch(self.url, data=data, format='json')
+                self.assertContains(response, 'requests are using', status_code=400)
+        # Adding an instrument type leaves the one in use, so is allowed
+        response = self.client.patch(
+            self.url, data={'instrument_types': ['1M0-SCICAM-SBIG', '1M0-NRES-SCICAM']}, format='json'
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_staff_cannot_delete_time_allocation_in_use(self):
+        now = timezone.now()
+        window = mixer.blend(Window, start=now + timedelta(hours=10), end=now + timedelta(hours=12))
+        create_simple_requestgroup(self.pi_user, self.proposal, window=window, instrument_type='1M0-SCICAM-SBIG')
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': True}))
+        response = self.client.delete(self.url)
+        self.assertContains(response, 'requests are using', status_code=400)
+        self.assertTrue(TimeAllocation.objects.filter(pk=self.time_allocation.id).exists())
+
+    def test_proposal_of_time_allocation_cannot_be_changed(self):
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': True}))
+        response = self.client.patch(self.url, data={'proposal': mixer.blend(Proposal).id}, format='json')
+        self.assertContains(response, 'proposal of a time allocation cannot be changed', status_code=400)
+        self.time_allocation.refresh_from_db()
+        self.assertEqual(self.time_allocation.proposal, self.proposal)
+
+    def test_staff_can_change_semester_and_instrument_types_of_time_allocation_not_in_use(self):
+        future_semester = mixer.blend(
+            Semester, start=timezone.now() + timedelta(days=31), end=timezone.now() + timedelta(days=90)
+        )
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': True}))
+        response = self.client.patch(
+            self.url, data={'semester': future_semester.id, 'instrument_types': ['1M0-NRES-SCICAM']}, format='json'
+        )
+        self.assertEqual(response.status_code, 200)
+        self.time_allocation.refresh_from_db()
+        self.assertEqual(self.time_allocation.semester, future_semester)
+        self.assertEqual(self.time_allocation.instrument_types, ['1M0-NRES-SCICAM'])
+
+    def test_overlapping_instrument_types_rejected(self):
+        self.client.force_login(blend_user(user_params={'is_staff': True}, profile_params={'staff_view': True}))
+        response = self.client.post(
+            reverse('api:timeallocations-list'),
+            data={'proposal': self.proposal.id, 'semester': self.current_semester.id, 'instrument_types': ['1M0-SCICAM-SBIG', '1M0-NRES-SCICAM']},
+            format='json'
+        )
+        self.assertContains(response, 'already has a time allocation', status_code=400)
+
+
+class TestSCAAdminInviteEmails(DramatiqTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sca_admin = blend_user()
+        sca = mixer.blend(ScienceCollaborationAllocation, admin=self.sca_admin, can_modify_memberships=True)
+        self.proposal = mixer.blend(Proposal, sca=sca)
+        mixer.blend(Membership, user=blend_user(), role=Membership.PI, proposal=self.proposal)
+        self.invite_url = reverse('api:proposals-invite', kwargs={'pk': self.proposal.id})
+        self.client.force_login(self.sca_admin)
+
+    def test_invite_emails_invitation_to_new_user(self):
+        self.client.post(self.invite_url, data={'emails': ['newpi@example.com'], 'role': Membership.PI})
+
+        self.broker.join('default')
+        self.worker.join()
+
+        invite = ProposalInvite.objects.get(proposal=self.proposal, email='newpi@example.com')
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ['newpi@example.com'])
+        self.assertIn(f'/proposal-invitation?code={invite.code}', str(mail.outbox[0].message()))
+
+    def test_invite_emails_existing_user_that_they_were_added(self):
+        existing_user = blend_user(user_params={'email': 'existing@example.com'})
+        self.client.post(self.invite_url, data={'emails': ['existing@example.com']})
+
+        self.broker.join('default')
+        self.worker.join()
+
+        self.assertTrue(Membership.objects.filter(proposal=self.proposal, user=existing_user).exists())
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ['existing@example.com'])
+        self.assertIn(self.proposal.title, str(mail.outbox[0].message()))
