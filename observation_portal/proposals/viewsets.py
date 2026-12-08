@@ -7,19 +7,27 @@ from django.utils.translation import gettext as _
 from django.utils.module_loading import import_string
 from django.utils import timezone
 from django.db import transaction
+from django.db.models import Q
 from django.conf import settings
 from rest_framework import status
+from rest_framework.serializers import ValidationError
+from simple_history.utils import bulk_update_with_history
 
-from observation_portal.accounts.permissions import IsPrincipleInvestigator
+from observation_portal.accounts.permissions import (
+    IsPrincipleInvestigator, CanModifySCAProposalDetails, CanModifySCAMemberships, CanModifySCATimeAllocations
+)
 from observation_portal.common.mixins import ListAsDictMixin, DetailAsDictMixin
 from observation_portal.common.utils import get_queryset_field_values
 from observation_portal.proposals.filters import SemesterFilter, ProposalFilter, MembershipFilter, ProposalInviteFilter
-from observation_portal.proposals.models import Proposal, Semester, ProposalNotification, Membership, ProposalInvite
+from observation_portal.proposals.models import (
+    Proposal, Semester, ProposalNotification, Membership, ProposalInvite, TimeAllocation
+)
 from observation_portal.common.schema import ObservationPortalSchema
 from observation_portal.common.doc_examples import EXAMPLE_RESPONSES
 
 
 class ProposalViewSet(DetailAsDictMixin, ListAsDictMixin, viewsets.ReadOnlyModelViewSet):
+    http_method_names = ('get', 'head', 'options', 'post', 'patch')
     permission_classes = (IsAuthenticated,)
     schema = ObservationPortalSchema(tags=['Proposals'])
     serializer_class = import_string(settings.SERIALIZERS['proposals']['Proposal'])
@@ -33,9 +41,31 @@ class ProposalViewSet(DetailAsDictMixin, ListAsDictMixin, viewsets.ReadOnlyModel
                 'sca', 'membership_set', 'membership_set__user', 'timeallocation_set'
             )
         else:
-            return self.request.user.proposal_set.all().prefetch_related(
+            # Users see the proposals they are members of, and all proposals of a Science Collaboration Allocation they admin
+            return Proposal.objects.filter(
+                Q(users=self.request.user) | Q(sca__admin=self.request.user)
+            ).distinct().prefetch_related(
                 'sca', 'membership_set', 'membership_set__user', 'timeallocation_set'
             )
+
+    def get_permissions(self):
+        if self.action == 'partial_update':
+            return [(IsAdminUser | CanModifySCAProposalDetails)()]
+        return super().get_permissions()
+
+    def partial_update(self, request, pk=None):
+        """
+        Update a proposal.
+
+        Admins of the proposal's Science Collaboration Allocation with permission to modify
+        proposal details can only update its title, abstract, tags, tac_rank and tac_priority.
+        """
+        proposal = self.get_object()
+        serializer = self.get_serializer(proposal, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        # Respond the same way as retrieving a proposal, which leaves out fields like the admin only notes
+        return Response(proposal.as_dict(), status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['post'])
     def notification(self, request, pk=None):
@@ -54,32 +84,49 @@ class ProposalViewSet(DetailAsDictMixin, ListAsDictMixin, viewsets.ReadOnlyModel
         else:
             return Response({'errors': request_serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
 
-    @action(detail=True, methods=['post'], permission_classes=(IsPrincipleInvestigator,))
+    @action(detail=True, methods=['post'], permission_classes=(IsPrincipleInvestigator | CanModifySCAMemberships,))
     def invite(self, request, pk=None):
-        """ Invite a Co-Investigator to the proposal. Must be a Principle Investigator.
+        """
+        Invite Principle Investigators or Co-Investigators to the proposal.
+
+        Must be a Principle Investigator, or the admin of the proposal's Science Collaboration Allocation with
+        permission to modify memberships.
         """
         proposal = self.get_object()
         request_serializer = self.get_request_serializer(
             data=request.data,
-            context={'user': self.request.user, 'proposal': proposal}
+            context={
+                'user': self.request.user,
+                'proposal': proposal,
+                'is_sca_admin': CanModifySCAMemberships().has_object_permission(request, self, proposal)
+            }
         )
         if request_serializer.is_valid():
-            proposal.add_users(request_serializer.validated_data['emails'], Membership.CI, request_serializer.validated_data.get('time_limit', -1))
+            role = request_serializer.validated_data['role']
+            proposal.add_users(request_serializer.validated_data['emails'], role, request_serializer.validated_data.get('time_limit', -1))
 
-            response_serializer = self.get_response_serializer({'message': _('Co Investigator(s) invited')})
+            message = _('Principal Investigator(s) invited') if role == Membership.PI else _('Co Investigator(s) invited')
+            response_serializer = self.get_response_serializer({'message': message})
             return Response(response_serializer.data, status=status.HTTP_200_OK)
         else:
             return Response(request_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-    @action(detail=True, methods=['post'], permission_classes=(IsPrincipleInvestigator,))
+    @action(detail=True, methods=['post'], permission_classes=(IsPrincipleInvestigator | CanModifySCAMemberships,))
     def globallimit(self, request, pk=None):
-        """ Set global time limit for Co-Investigators. Must be a Principle Investigator
+        """
+        Set global time limit for Co-Investigators.
+
+        Must be a Principle Investigator, or the admin of the proposal's Science Collaboration Allocation with
+        permission to modify memberships.
         """
         proposal = self.get_object()
         request_serializer = self.get_request_serializer(data=request.data)
         if request_serializer.is_valid():
             time_limit_hours = request_serializer.validated_data['time_limit_hours']
-            proposal.membership_set.filter(role=Membership.CI).update(time_limit=time_limit_hours * 3600)
+            memberships = list(proposal.membership_set.filter(role=Membership.CI))
+            for membership in memberships:
+                membership.time_limit = time_limit_hours * 3600
+            bulk_update_with_history(memberships, Membership, ['time_limit'], default_user=request.user)
 
             response_serializer = self.get_response_serializer({'message': f'All CI time limits set to {time_limit_hours} hours'})
             return Response(response_serializer.data, status=status.HTTP_200_OK)
@@ -194,8 +241,9 @@ class SemesterViewSet(viewsets.ReadOnlyModelViewSet):
         return example_responses.get(self.action)
 
 
-class MembershipViewSet(ListAsDictMixin, DetailAsDictMixin, mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
-    http_method_names = ('get', 'head', 'options', 'post', 'delete')
+class MembershipViewSet(ListAsDictMixin, DetailAsDictMixin, mixins.CreateModelMixin, mixins.UpdateModelMixin,
+                        mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
+    http_method_names = ('get', 'head', 'options', 'post', 'patch', 'delete')
     schema = ObservationPortalSchema(tags=['Proposals'])
     filter_backends = (DjangoFilterBackend, filters.OrderingFilter,)
     filterset_class = MembershipFilter
@@ -212,13 +260,22 @@ class MembershipViewSet(ListAsDictMixin, DetailAsDictMixin, mixins.DestroyModelM
             memberships_where_user_is_pi = Membership.objects.filter(
                 proposal__in=self.request.user.proposal_set.filter(membership__role=Membership.PI)
             )
-            all_memberships = users_memberships | memberships_where_user_is_pi | pi_memberships_of_users_proposals
+            memberships_where_user_is_sca_admin = Membership.objects.filter(proposal__sca__admin=self.request.user)
+            all_memberships = (
+                users_memberships | memberships_where_user_is_pi | pi_memberships_of_users_proposals
+                | memberships_where_user_is_sca_admin
+            )
             return all_memberships.distinct()
 
     def get_permissions(self):
-        pi_only_actions = ('destroy', 'limit')
-        if self.action in pi_only_actions:
-            permission_classes = [IsPrincipleInvestigator]
+        if self.action == 'create':
+            permission_classes = [IsAdminUser]
+        elif self.action == 'partial_update':
+            permission_classes = [IsAdminUser | CanModifySCAMemberships]
+        elif self.action == 'destroy':
+            permission_classes = [IsAdminUser | IsPrincipleInvestigator | CanModifySCAMemberships]
+        elif self.action == 'limit':
+            permission_classes = [IsPrincipleInvestigator | CanModifySCAMemberships]
         else:
             permission_classes = [IsAuthenticated]
         return [permission() for permission in permission_classes]
@@ -244,7 +301,13 @@ class MembershipViewSet(ListAsDictMixin, DetailAsDictMixin, mixins.DestroyModelM
             return Response({'errors': request_serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
 
     def perform_destroy(self, instance):
-        if instance.role == Membership.CI:
+        if instance.role == Membership.CI or self.request.user.is_staff:
+            instance.delete()
+        elif CanModifySCAMemberships().has_object_permission(self.request, self, instance):
+            # The admin of the proposal's Science Collaboration Allocation can remove a Principal Investigator, as long
+            # as the proposal is left with at least one
+            if not instance.proposal.membership_set.filter(role=Membership.PI).exclude(pk=instance.pk).exists():
+                raise ValidationError(_('The only Principal Investigator of a proposal cannot be removed'))
             instance.delete()
 
     def get_request_serializer(self, *args, **kwargs):
@@ -256,6 +319,38 @@ class MembershipViewSet(ListAsDictMixin, DetailAsDictMixin, mixins.DestroyModelM
         serializers = {'limit': import_string(settings.SERIALIZERS['proposals']['TimeLimitResponse'])}
 
         return serializers.get(self.action, self.serializer_class)(*args, **kwargs)
+
+
+class TimeAllocationViewSet(ListAsDictMixin, DetailAsDictMixin, mixins.CreateModelMixin, mixins.UpdateModelMixin,
+                            mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
+    http_method_names = ('get', 'head', 'options', 'post', 'patch', 'delete')
+    schema = ObservationPortalSchema(tags=['Proposals'])
+    filter_backends = (DjangoFilterBackend, filters.OrderingFilter,)
+    filterset_fields = ('proposal', 'semester')
+    serializer_class = import_string(settings.SERIALIZERS['proposals']['TimeAllocation'])
+
+    def get_queryset(self):
+        if self.request.user.is_staff and self.request.user.profile.staff_view:
+            return TimeAllocation.objects.all()
+        else:
+            return TimeAllocation.objects.filter(
+                Q(proposal__users=self.request.user) | Q(proposal__sca__admin=self.request.user)
+            ).distinct()
+
+    def get_permissions(self):
+        if self.action in ('create', 'destroy'):
+            permission_classes = [IsAdminUser]
+        elif self.action == 'partial_update':
+            permission_classes = [IsAdminUser | CanModifySCATimeAllocations]
+        else:
+            permission_classes = [IsAuthenticated]
+        return [permission() for permission in permission_classes]
+
+    def perform_destroy(self, instance):
+        # Deleting is the same as changing it to have no instrument types
+        if instance.change_affects_requests(instance.semester, []):
+            raise ValidationError(_('Cannot delete a time allocation that requests are using'))
+        instance.delete()
 
 
 class ProposalInviteViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
@@ -270,12 +365,11 @@ class ProposalInviteViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelView
             return ProposalInvite.objects.all()
         else:
             proposals = self.request.user.proposal_set.filter(membership__role=Membership.PI)
-            return ProposalInvite.objects.filter(proposal__in=proposals)
+            return ProposalInvite.objects.filter(Q(proposal__in=proposals) | Q(proposal__sca__admin=self.request.user))
 
     def get_permissions(self):
-        pi_only_actions = ('destroy', )
-        if self.action in pi_only_actions:
-            permission_classes = [IsPrincipleInvestigator]
+        if self.action == 'destroy':
+            permission_classes = [IsPrincipleInvestigator | CanModifySCAMemberships]
         else:
             permission_classes = [IsAuthenticated]
         return [permission() for permission in permission_classes]

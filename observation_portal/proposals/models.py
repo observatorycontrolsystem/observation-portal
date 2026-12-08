@@ -10,6 +10,7 @@ from django.utils.html import strip_tags
 from django.utils.module_loading import import_string
 from django.conf import settings
 from collections import namedtuple
+from simple_history.models import HistoricalRecords
 
 import logging
 import uuid
@@ -88,6 +89,17 @@ class ScienceCollaborationAllocation(models.Model):
     id = models.CharField(max_length=20, primary_key=True)
     name = models.CharField(max_length=255, blank=True, default='')
     admin = models.OneToOneField(User, null=True, blank=True, on_delete=models.SET_NULL)
+    can_modify_proposal_details = models.BooleanField(
+        default=False, help_text='Allow the admin to modify details of proposals in this SCA'
+    )
+    can_modify_memberships = models.BooleanField(
+        default=False, help_text='Allow the admin to add, remove, or edit memberships of proposals in this SCA'
+    )
+    can_modify_time_allocations = models.BooleanField(
+        default=False,
+        help_text='Allow the admin to modify existing current or future semester time allocations of proposals in this SCA, '
+                  'if all their instrument types are on telescopes in this SCA\'s collaboration allocations'
+    )
 
     def __str__(self):
         return self.id
@@ -105,6 +117,9 @@ class ScienceCollaborationAllocation(models.Model):
         return {
             'name': self.name,
             'id': self.id,
+            'can_modify_proposal_details': self.can_modify_proposal_details,
+            'can_modify_memberships': self.can_modify_memberships,
+            'can_modify_time_allocations': self.can_modify_time_allocations,
             'collaborationallocation_set': [alloc.as_dict() for alloc in self.collaborationallocation_set.all()]
         }
 
@@ -145,6 +160,8 @@ class Proposal(models.Model):
     # Misc
     created = models.DateTimeField(auto_now_add=True)
     modified = models.DateTimeField(auto_now=True)
+
+    history = HistoricalRecords(excluded_fields=['modified'])
 
     class Meta:
         ordering = ('title',)
@@ -254,6 +271,8 @@ class TimeAllocation(models.Model):
         help_text='One or more instrument_types to share this time allocation'
     )
 
+    history = HistoricalRecords()
+
     class Meta:
         ordering = ('-semester__id',)
         constraints = [
@@ -268,6 +287,26 @@ class TimeAllocation(models.Model):
 
     def as_dict(self, exclude=None):
         return import_string(settings.AS_DICT['proposals']['TimeAllocation'])(self, exclude=exclude)
+
+    def change_affects_requests(self, semester, instrument_types):
+        """
+        Check whether this change would remove time that scheduled requests are using.
+
+        Changing this time allocation to the given semester and instrument_types would remove time that
+        scheduled requests of its proposal are using.
+        """
+        semester_changed = semester != self.semester
+        requestgroups = self.proposal.requestgroup_set.prefetch_related(
+            'requests', 'requests__windows', 'requests__configurations'
+        )
+        for requestgroup in requestgroups:
+            if requestgroup.observation_type not in requestgroup.NON_SCHEDULED_TYPES:
+                for request in requestgroup.requests.all():
+                    for tak in request.time_allocation_keys:
+                        if tak.instrument_type in self.instrument_types and tak.semester == self.semester.id:
+                            if tak.instrument_type not in instrument_types or semester_changed:
+                                return True
+        return False
 
     def save(self, *args, **kwargs):
         tas_count = TimeAllocation.objects.filter(proposal=self.proposal, semester=self.semester,
@@ -293,6 +332,8 @@ class Membership(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE)
     role = models.CharField(max_length=5, choices=ROLE_CHOICES)
     time_limit = models.IntegerField(default=-1)  # seconds, -1 is unlimited
+
+    history = HistoricalRecords()
 
     class Meta:
         unique_together = ('user', 'proposal')

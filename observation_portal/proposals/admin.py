@@ -12,6 +12,8 @@ from django.http import HttpResponseRedirect
 from django.shortcuts import redirect, render
 from django.views.generic import FormView
 from django_object_actions import DjangoObjectActions, action
+from simple_history.admin import SimpleHistoryAdmin
+from simple_history.utils import bulk_update_with_history
 
 from observation_portal.common.configdb import configdb
 from observation_portal.common.admin import export_sciapps_key_data_tsv
@@ -47,7 +49,7 @@ class CollaborationAllocationAdminInline(admin.TabularInline):
 
 
 class ScienceCollaborationAllocationAdmin(admin.ModelAdmin):
-    list_display = ('id', 'name')
+    list_display = ('id', 'name', 'can_modify_proposal_details', 'can_modify_memberships', 'can_modify_time_allocations')
     raw_id_fields = ['admin']
     inlines = [CollaborationAllocationAdminInline]
 
@@ -82,7 +84,7 @@ class ProposalTagListFilter(admin.SimpleListFilter):
             return queryset
 
 
-class ProposalAdmin(DjangoObjectActions, admin.ModelAdmin):
+class ProposalAdmin(DjangoObjectActions, SimpleHistoryAdmin):
     list_display = (
         'id',
         'active',
@@ -109,13 +111,19 @@ class ProposalAdmin(DjangoObjectActions, admin.ModelAdmin):
     semesters.ordering = ''
 
     def activate_selected(self, request, queryset):
-        activated = queryset.filter(active=False).update(active=True)
+        proposals = list(queryset.filter(active=False))
+        for proposal in proposals:
+            proposal.active = True
+        activated = bulk_update_with_history(proposals, Proposal, ['active'], default_user=request.user)
         self.message_user(request, 'Successfully activated {} proposal(s)'.format(activated))
     activate_selected.short_description = 'Activate selected inactive proposals'
 
     @admin.action(description='Deactivate selected proposals')
     def deactivate_selected(self, request, queryset):
-        deactivated = queryset.update(active=False)
+        proposals = list(queryset)
+        for proposal in proposals:
+            proposal.active = False
+        deactivated = bulk_update_with_history(proposals, Proposal, ['active'], default_user=request.user)
         self.message_user(request, 'Successfully deactivated {} proposal(s)'.format(deactivated))
 
     def get_readonly_fields(self, request, obj=None):
@@ -215,7 +223,10 @@ class ProposalAdmin(DjangoObjectActions, admin.ModelAdmin):
 
     @admin.action(description='Make proposals Public')
     def makepublic_selected(self, request, queryset):
-        public = queryset.update(public=True)
+        proposals = list(queryset)
+        for proposal in proposals:
+            proposal.public = True
+        public = bulk_update_with_history(proposals, Proposal, ['public'], default_user=request.user)
         self.message_user(request, 'Successfully made {} proposal(s) public'.format(public))
 
     @admin.action(description='Rollover time allocation for selected proposals')
@@ -261,7 +272,7 @@ class ProposalAdmin(DjangoObjectActions, admin.ModelAdmin):
 def import_csv_data(csv_file, semester, sca) -> int:
     reader = csv.DictReader(io.TextIOWrapper(csv_file))
     created = 0
-    proposals_without_pi = []
+    invited_emails = []
     available_instrument_types = configdb.get_instrument_types()
     try:
         for row in reader:
@@ -285,8 +296,10 @@ def import_csv_data(csv_file, semester, sca) -> int:
                     user = User.objects.get(email__iexact=pi_email)
                     Membership.objects.create(user=user, proposal=proposal, role="PI")
                 except User.DoesNotExist:
-                    # Log proposal without PI linked for admin review later.
-                    proposals_without_pi.append(proposal.id)
+                    pi_invite = ProposalInvite.objects.create(proposal=proposal, email=pi_email, role="PI")
+                    # Defer the email until the import transaction commits so a failed import sends no invitations
+                    transaction.on_commit(pi_invite.send_invitation, robust=True)
+                    invited_emails.append(pi_email)
 
             coi_emails = row["cois_email"].replace(" ", "").split(";")
             for email in coi_emails:
@@ -295,8 +308,9 @@ def import_csv_data(csv_file, semester, sca) -> int:
                         user = User.objects.get(email__iexact=email)
                         Membership.objects.create(user=user, proposal=proposal, role="CI")
                     except User.DoesNotExist:
-                        # Do nothing if COIs don't exist - the PI can invite them later
-                        pass
+                        coi_invite = ProposalInvite.objects.create(proposal=proposal, email=email, role="CI")
+                        transaction.on_commit(coi_invite.send_invitation, robust=True)
+                        invited_emails.append(email)
 
             # Create a TimeAllocation
             tc = float(row["time_critical_time"]) if row["time_critical_time"] else 0.0
@@ -311,7 +325,7 @@ def import_csv_data(csv_file, semester, sca) -> int:
             created += 1
     except Exception as e:
         raise RuntimeError(f"Error occured on row {created + 1}") from e
-    return created, proposals_without_pi
+    return created, invited_emails
 
 
 class ImportCSVForm(forms.Form):
@@ -332,7 +346,7 @@ class ImportCSVView(FormView):
     def form_valid(self, form):
         try:
             with transaction.atomic():
-                num_imported, proposals_without_pis = import_csv_data(
+                num_imported, invited_emails = import_csv_data(
                     form.files["csv_file"], form.cleaned_data["semester"], form.cleaned_data["sca"]
                 )
         except Exception as e:
@@ -342,15 +356,15 @@ class ImportCSVView(FormView):
             )
             return redirect("admin:proposals_proposal_changelist")
         message = f"Successfully imported {num_imported} proposals."
-        if proposals_without_pis:
-            message += f" The following proposals' PI accounts were not found and could not be linked: {', '.join(proposals_without_pis)}"
+        if invited_emails:
+            message += f" The following users did not have accounts and were sent proposal invitations: {', '.join(invited_emails)}"
         self.admin.message_user(
             self.request, message
         )
         return redirect("admin:proposals_proposal_changelist")
 
 
-class MembershipAdmin(admin.ModelAdmin):
+class MembershipAdmin(SimpleHistoryAdmin):
     list_display = ('proposal', 'proposal_title', 'user', 'role')
     list_filter = ('role',)
     search_fields = ['proposal__id', 'user__username', 'user__email', 'proposal__title']
@@ -387,12 +401,25 @@ class TimeAllocationInstrumentTypesFilter(admin.SimpleListFilter):
             queryset = queryset.filter(instrument_types__contains=[lookup_value])
         return queryset
 
-class TimeAllocationAdmin(admin.ModelAdmin):
+class TimeAllocationAdmin(SimpleHistoryAdmin):
     list_display = ['semester', 'proposal', 'instrument_types']
     list_filter = [TimeAllocationInstrumentTypesFilter, 'semester', 'proposal']
     autocomplete_fields = ['semester', 'proposal']
 
     form = TimeAllocationForm
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj:
+            return self.readonly_fields + ('proposal',)
+        return self.readonly_fields
+
+    def get_deleted_objects(self, objs, request):
+        # Listing time allocations as protected makes the delete view and the delete selected action refuse to delete them
+        deleted_objects, model_count, perms_needed, protected = super().get_deleted_objects(objs, request)
+        for time_allocation in objs:
+            if time_allocation.change_affects_requests(time_allocation.semester, []):
+                protected.append(f'{time_allocation} is in use by requests')
+        return deleted_objects, model_count, perms_needed, protected
 
 admin.site.register(Semester, SemesterAdmin)
 admin.site.register(ScienceCollaborationAllocation, ScienceCollaborationAllocationAdmin)
