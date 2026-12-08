@@ -54,7 +54,10 @@ class ProposalViewSet(DetailAsDictMixin, ListAsDictMixin, viewsets.ReadOnlyModel
         return super().get_permissions()
 
     def partial_update(self, request, pk=None):
-        """ Update a proposal. Admins of the proposal's Science Collaboration Allocation with permission to modify
+        """
+        Update a proposal.
+
+        Admins of the proposal's Science Collaboration Allocation with permission to modify
         proposal details can only update its title, abstract, tags, tac_rank and tac_priority.
         """
         proposal = self.get_object()
@@ -83,8 +86,11 @@ class ProposalViewSet(DetailAsDictMixin, ListAsDictMixin, viewsets.ReadOnlyModel
 
     @action(detail=True, methods=['post'], permission_classes=(IsPrincipleInvestigator | CanModifySCAMemberships,))
     def invite(self, request, pk=None):
-        """ Invite Principle Investigators or Co-Investigators to the proposal. Must be a Principle Investigator, or the
-        admin of the proposal's Science Collaboration Allocation with permission to modify memberships.
+        """
+        Invite Principle Investigators or Co-Investigators to the proposal.
+
+        Must be a Principle Investigator, or the admin of the proposal's Science Collaboration Allocation with
+        permission to modify memberships.
         """
         proposal = self.get_object()
         request_serializer = self.get_request_serializer(
@@ -107,8 +113,11 @@ class ProposalViewSet(DetailAsDictMixin, ListAsDictMixin, viewsets.ReadOnlyModel
 
     @action(detail=True, methods=['post'], permission_classes=(IsPrincipleInvestigator | CanModifySCAMemberships,))
     def globallimit(self, request, pk=None):
-        """ Set global time limit for Co-Investigators. Must be a Principle Investigator, or the admin of the proposal's
-        Science Collaboration Allocation with permission to modify memberships.
+        """
+        Set global time limit for Co-Investigators.
+
+        Must be a Principle Investigator, or the admin of the proposal's Science Collaboration Allocation with
+        permission to modify memberships.
         """
         proposal = self.get_object()
         request_serializer = self.get_request_serializer(data=request.data)

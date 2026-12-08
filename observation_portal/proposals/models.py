@@ -289,8 +289,11 @@ class TimeAllocation(models.Model):
         return import_string(settings.AS_DICT['proposals']['TimeAllocation'])(self, exclude=exclude)
 
     def change_affects_requests(self, semester, instrument_types):
-        """ Whether changing this time allocation to the given semester and instrument_types would remove time that
-        scheduled requests of its proposal are using
+        """
+        Check whether this change would remove time that scheduled requests are using.
+
+        Changing this time allocation to the given semester and instrument_types would remove time that
+        scheduled requests of its proposal are using.
         """
         semester_changed = semester != self.semester
         requestgroups = self.proposal.requestgroup_set.prefetch_related(

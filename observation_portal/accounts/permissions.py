@@ -49,8 +49,13 @@ class IsPrincipleInvestigatorOfAnyProposal(IsAuthenticated):
 
 
 class IsSCAAdminWithPermission(IsAuthenticated):
-    """The user is the admin of the Science Collaboration Allocation of the associated object's proposal, and that
-    Science Collaboration Allocation has been given sca_permission"""
+    """
+    The user is the admin of the associated object's Science Collaboration Allocation with sca_permission.
+
+    The user is the admin of the Science Collaboration Allocation of the associated object's proposal, and that
+    Science Collaboration Allocation has been given sca_permission.
+    """
+
     sca_permission = None
 
     def has_object_permission(self, request, view, obj):
