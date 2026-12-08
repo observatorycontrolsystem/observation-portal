@@ -1,5 +1,6 @@
 from django.test import TestCase
 from django.core import mail
+from django.forms import inlineformset_factory
 from django.contrib.auth.models import User
 from django.db.utils import IntegrityError
 from django.urls import reverse
@@ -15,7 +16,7 @@ from observation_portal.accounts.test_utils import blend_user
 from observation_portal.common.test_helpers import create_simple_requestgroup
 from observation_portal.proposals.tasks import time_allocation_reminder
 from observation_portal.requestgroups.signals import handlers  # DO NOT DELETE, needed to active signals
-from observation_portal.proposals.forms import TimeAllocationForm
+from observation_portal.proposals.forms import TimeAllocationForm, TimeAllocationFormSet
 
 
 class TestProposal(DramatiqTestCase):
@@ -425,6 +426,53 @@ class TestProposalAdmin(TestCase):
         taf = TimeAllocationForm(data=ta_dict, instance=time_allocation2)
         self.assertFalse(taf.is_valid())
         self.assertIn("must be unique", taf.non_field_errors()[0])
+
+    def test_inline_cannot_delete_time_allocation_in_use(self):
+        TimeAllocationInlineFormSet = inlineformset_factory(
+            Proposal, TimeAllocation, form=TimeAllocationForm, formset=TimeAllocationFormSet, extra=0
+        )
+        prefix = 'timeallocation_set'
+        data = {f'{prefix}-TOTAL_FORMS': '1', f'{prefix}-INITIAL_FORMS': '1', f'{prefix}-0-DELETE': 'on'}
+        data.update({f'{prefix}-0-{field}': value for field, value in self.time_allocation.as_dict().items()})
+        formset = TimeAllocationInlineFormSet(data, instance=self.proposal)
+        self.assertFalse(formset.is_valid())
+        self.assertIn('Cannot delete TimeAllocation when it is in use', formset.non_form_errors())
+
+    def test_cannot_delete_time_allocation_in_use(self):
+        delete_requests = {
+            'delete view': (
+                reverse('admin:proposals_timeallocation_delete', args=[self.time_allocation.id]), {'post': 'yes'}
+            ),
+            'delete selected action': (
+                reverse('admin:proposals_timeallocation_changelist'),
+                {'action': 'delete_selected', '_selected_action': [self.time_allocation.id], 'post': 'yes'}
+            )
+        }
+        for name, (url, data) in delete_requests.items():
+            with self.subTest(name):
+                response = self.client.post(url, data=data)
+                self.assertContains(response, 'is in use by requests')
+                self.assertTrue(TimeAllocation.objects.filter(pk=self.time_allocation.id).exists())
+
+    def test_can_delete_time_allocation_not_in_use(self):
+        unused_time_allocation = mixer.blend(
+            TimeAllocation, proposal=self.proposal, semester=self.current_semester, instrument_types=['2M0-FLOYDS-SCICAM']
+        )
+        self.client.post(
+            reverse('admin:proposals_timeallocation_delete', args=[unused_time_allocation.id]), data={'post': 'yes'}
+        )
+        self.assertFalse(TimeAllocation.objects.filter(pk=unused_time_allocation.id).exists())
+
+    def test_cannot_change_time_allocation_proposal(self):
+        data = self.time_allocation.as_dict()
+        data['proposal'] = self.proposals[1].id
+        response = self.client.post(
+            reverse('admin:proposals_timeallocation_change', args=[self.time_allocation.id]), data=data
+        )
+        # The change saves, but the proposal is read only so is left as it was
+        self.assertEqual(response.status_code, 302)
+        self.time_allocation.refresh_from_db()
+        self.assertEqual(self.time_allocation.proposal, self.proposal)
 
     def test_rollover_selected(self):
         self.client.post(
