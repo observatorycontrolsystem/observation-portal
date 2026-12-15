@@ -4,11 +4,11 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 images:
-- digest: sha256:a9116d827e20f0419797b80b0f6f39cd9b0b2df4b66089041c9eacb0740d2ae5
+- digest: sha256:3e0a8467a7699662dab51fbe25f8b13e539f285cb73f6272c0e3616d0fb6af97
   name: nginx-mod-zip
   newName: ghcr.io/observatorycontrolsystem/observation-portal/nginx-mod-zip
-  newTag: v4.18.13
-- digest: sha256:0543b343d5411ef592c97e2fb69de316e07f7f29f57d72d2a6fff8c267e36599
+  newTag: v4.19.0
+- digest: sha256:fc5db317dde98e2a5d08d2a894abb39c9521c73aff4dc5fe1f13529c776eddc2
   name: observation-portal
   newName: ghcr.io/observatorycontrolsystem/observation-portal/observation-portal
-  newTag: v4.18.13
+  newTag: v4.19.0
