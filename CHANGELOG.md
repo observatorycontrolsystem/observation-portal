@@ -10,6 +10,12 @@ This project adheres to semantic versioning.
 
 ### Removed
 
+## [4.19.0] - 2026-12-15
+### Added
+- django-simple-history for history of user initiated Proposal, TimeAllocation, and Membership
+- Added additional optional permissions to SCA admins, to allow API control of certain aspects of proposals, time allocation, and memberships within their SCA.
+
+
 ## [4.18.13] - 2026-11-16
 ### Changed
 - Registration template page has been updated to improve clarity
