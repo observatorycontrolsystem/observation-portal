@@ -427,6 +427,56 @@ class TestProposalAdmin(TestCase):
         self.assertFalse(taf.is_valid())
         self.assertIn("must be unique", taf.non_field_errors()[0])
 
+    def test_clean_time_allocation_update_std_updates_ipp(self):
+        ta_dict = self.time_allocation.as_dict()
+        std_change = 10
+        expected_std_allocation = ta_dict['std_allocation'] + std_change
+        expected_ipp_limit = ta_dict['ipp_limit'] + std_change * 0.1
+        expected_ipp_time_available = ta_dict['ipp_time_available'] + std_change * 0.05
+        ta_dict['std_allocation'] = ta_dict['std_allocation'] + 10.0
+        taf = TimeAllocationForm(data=ta_dict, instance=self.time_allocation)
+        self.assertTrue(taf.is_valid())
+        taf.save()
+        updated_ta_dict = self.time_allocation.as_dict()
+        self.assertEqual(updated_ta_dict['std_allocation'], expected_std_allocation)
+        self.assertEqual(updated_ta_dict['ipp_limit'], expected_ipp_limit)
+        self.assertEqual(updated_ta_dict['ipp_time_available'], expected_ipp_time_available)
+
+    def test_clean_time_allocation_update_std_and_ipp_limit_does_not_update_ipp(self):
+            ta_dict = self.time_allocation.as_dict()
+            std_change = 10
+            ipp_limit_change = .5
+            expected_std_allocation = ta_dict['std_allocation'] + std_change
+            expected_ipp_limit = ta_dict['ipp_limit'] + ipp_limit_change
+            expected_ipp_time_available = ta_dict['ipp_time_available']
+            ta_dict['std_allocation'] = ta_dict['std_allocation'] + 10.0
+            ta_dict['ipp_limit'] += ipp_limit_change
+            taf = TimeAllocationForm(data=ta_dict, instance=self.time_allocation)
+            self.assertTrue(taf.is_valid())
+            taf.save()
+            updated_ta_dict = self.time_allocation.as_dict()
+            self.assertEqual(updated_ta_dict['std_allocation'], expected_std_allocation)
+            self.assertEqual(updated_ta_dict['ipp_limit'], expected_ipp_limit)
+            self.assertEqual(updated_ta_dict['ipp_time_available'], expected_ipp_time_available)
+
+    def test_clean_time_allocation_update_std_and_ipp_available_does_not_update_ipp(self):
+            ta_dict = self.time_allocation.as_dict()
+            std_change = 10
+            ipp_available_change = .5
+            expected_std_allocation = ta_dict['std_allocation'] + std_change
+            expected_ipp_limit = ta_dict['ipp_limit']
+            expected_ipp_time_available = ta_dict['ipp_time_available'] + ipp_available_change
+            ta_dict['std_allocation'] = ta_dict['std_allocation'] + 10.0
+            ta_dict['ipp_time_available'] += ipp_available_change
+            taf = TimeAllocationForm(data=ta_dict, instance=self.time_allocation)
+            self.assertTrue(taf.is_valid())
+            taf.save()
+            updated_ta_dict = self.time_allocation.as_dict()
+            self.assertEqual(updated_ta_dict['std_allocation'], expected_std_allocation)
+            self.assertEqual(updated_ta_dict['ipp_limit'], expected_ipp_limit)
+            self.assertEqual(updated_ta_dict['ipp_time_available'], expected_ipp_time_available)
+
+
     def test_inline_cannot_delete_time_allocation_in_use(self):
         TimeAllocationInlineFormSet = inlineformset_factory(
             Proposal, TimeAllocation, form=TimeAllocationForm, formset=TimeAllocationFormSet, extra=0
