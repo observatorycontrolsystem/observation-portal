@@ -37,6 +37,8 @@ class TimeAllocationForm(forms.ModelForm):
         instrument_types_changed = cleaned_data.get('instrument_types') != self.instance.instrument_types
         semester_changed = cleaned_data.get('semester') != self.instance.semester
         std_time_changed = cleaned_data.get('std_allocation') != self.instance.std_allocation
+        ipp_changed = (cleaned_data.get('ipp_limit') != self.instance.ipp_limit 
+                       or cleaned_data.get('ipp_time_available') != self.instance.ipp_time_available)
         if instrument_types_changed or semester_changed:
             # instrument_type has changed. We should block this if the old instrument_type was in use
             if self.instance.change_affects_requests(cleaned_data.get('semester'), cleaned_data.get('instrument_types')):
@@ -46,7 +48,7 @@ class TimeAllocationForm(forms.ModelForm):
                                                       instrument_types__overlap=cleaned_data.get('instrument_types')).count()
             if tas_count > 0:
                 raise forms.ValidationError("The TimeAllocation's combination of semester, proposal and instrument_type must be unique")
-        if std_time_changed:
+        if std_time_changed and not ipp_changed:
             # If the standard time allocation has changed, update the available and max IPP
             time_difference = self.instance.std_allocation - cleaned_data.get('std_allocation')
             ipp_difference = time_difference * 0.1
