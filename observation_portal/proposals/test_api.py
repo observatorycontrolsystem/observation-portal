@@ -92,6 +92,32 @@ class TestProposalApiList(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['count'], 3)
 
+    def test_filter_for_sca(self):
+        sca = mixer.blend(ScienceCollaborationAllocation)
+        self.proposals[0].sca = sca
+        self.proposals[0].save()
+        self.proposals[2].sca = sca
+        self.proposals[2].save()
+        self.client.force_login(self.user)
+        response = self.client.get(reverse('api:proposals-list') + f'?sca={sca.id}')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['count'], 2)
+        self.assertContains(response, self.proposals[0].id)
+        self.assertContains(response, self.proposals[2].id)
+        self.assertNotContains(response, self.proposals[1].id)
+
+    def test_filter_for_sca_does_not_return_proposals_user_cannot_see(self):
+        sca = mixer.blend(ScienceCollaborationAllocation)
+        self.proposals[0].sca = sca
+        self.proposals[0].save()
+        other_proposal = mixer.blend(Proposal, sca=sca)
+        self.client.force_login(self.user)
+        response = self.client.get(reverse('api:proposals-list') + f'?sca={sca.id}')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['count'], 1)
+        self.assertContains(response, self.proposals[0].id)
+        self.assertNotContains(response, other_proposal.id)
+
     def test_normal_user_sees_only_their_tags(self):
         mixer.blend(Proposal, tags=['secret'])
         self.client.force_login(self.user)
@@ -378,7 +404,19 @@ class TestMembershipLimitApi(APITestCase):
         )
         membership.refresh_from_db()
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(membership.time_limit, -3600)
+        self.assertEqual(membership.time_limit, -1)
+
+    def test_any_negative_limit_is_set_as_no_limit(self):
+        self.client.force_login(self.pi_user)
+        membership = self.ci_user_1.membership_set.first()
+        for time_limit_hours in [-5, -0.5]:
+            response = self.client.post(
+                reverse('api:memberships-limit', kwargs={'pk': membership.id}),
+                data={'time_limit_hours': time_limit_hours},
+            )
+            membership.refresh_from_db()
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(membership.time_limit, -1)
 
     def test_cannot_set_the_limit_on_pi_membership(self):
         self.client.force_login(self.pi_user)
@@ -415,6 +453,18 @@ class TestGlobalMembershipLimitApi(APITestCase):
             latest_history = membership.history.latest()
             self.assertEqual(latest_history.history_user, self.pi_user)
             self.assertEqual(latest_history.diff_against(latest_history.prev_record).changed_fields, ['time_limit'])
+
+    def test_any_negative_globallimit_is_set_as_no_limit(self):
+        self.client.force_login(self.pi_user)
+        for time_limit_hours in [-5, -0.5]:
+            response = self.client.post(
+                reverse('api:proposals-globallimit', kwargs={'pk': self.proposal.id}),
+                data={'time_limit_hours': time_limit_hours}
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(Membership.objects.filter(role=Membership.PI).first().time_limit, 0)
+            for membership in Membership.objects.filter(role=Membership.CI):
+                self.assertEqual(membership.time_limit, -1)
 
     def test_pi_cannot_set_globallimit_on_other_proposal(self):
         other_proposal = mixer.blend(Proposal)
@@ -476,7 +526,7 @@ class TestGlobalMembershipLimitApi(APITestCase):
         )
         self.assertEqual(response.status_code, 200)
         for membership in Membership.objects.filter(role=Membership.CI):
-            self.assertEqual(membership.time_limit, -3600)
+            self.assertEqual(membership.time_limit, -1)
 
 
 class TestProposalInvitesListApi(APITestCase):
@@ -1017,7 +1067,8 @@ class TestMembershipDetailApi(APITestCase):
         self.client.force_login(self.pi_user)
         self.assertEqual(self.proposal.membership_set.count(), 3)
         response = self.client.delete(reverse('api:memberships-detail', kwargs={'pk': self.pim.id}))
-        self.assertEqual(response.status_code, 204)
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('cannot remove a Principal Investigator', response.json()['detail'])
         self.assertEqual(self.proposal.membership_set.count(), 3)
 
     def test_pi_cannot_delete_another_pi_on_their_own_proposal(self):
@@ -1025,7 +1076,8 @@ class TestMembershipDetailApi(APITestCase):
         self.client.force_login(self.pi_user)
         self.assertEqual(self.proposal.membership_set.count(), 4)
         response = self.client.delete(reverse('api:memberships-detail', kwargs={'pk': second_pi_membership.id}))
-        self.assertEqual(response.status_code, 204)
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('cannot remove a Principal Investigator', response.json()['detail'])
         self.assertEqual(self.proposal.membership_set.count(), 4)
 
 
@@ -1086,6 +1138,27 @@ class TestMembershipListApi(APITestCase):
         self.assertEqual(len(response.json()['results']), 2)
         for membership in response.json()['results']:
             self.assertEqual(membership['proposal'], self.first_proposal.id)
+
+    def test_order_memberships_by_role_then_username(self):
+        proposal = mixer.blend(Proposal)
+        users = {
+            username: blend_user(user_params={'username': username, 'is_staff': False, 'is_superuser': False})
+            for username in ['zoe', 'bob', 'yuri', 'alice', 'mike']
+        }
+        for username in ['zoe', 'bob']:
+            mixer.blend(Membership, user=users[username], role=Membership.PI, proposal=proposal)
+        for username in ['yuri', 'alice', 'mike']:
+            mixer.blend(Membership, user=users[username], role=Membership.CI, proposal=proposal)
+        self.client.force_login(users['bob'])
+        # Descending role puts PI before CI
+        response = self.client.get(
+            reverse('api:memberships-list') + f'?proposal={proposal.id}&ordering=-role,user__username'
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [membership['username'] for membership in response.json()['results']],
+            ['bob', 'zoe', 'alice', 'mike', 'yuri']
+        )
 
 
 class TestSCAAdminProposalAccessApi(APITestCase):

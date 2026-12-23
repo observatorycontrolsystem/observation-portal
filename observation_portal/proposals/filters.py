@@ -2,7 +2,9 @@ import django_filters
 from django.utils import timezone
 from dateutil.parser import parse
 
-from observation_portal.proposals.models import Semester, Proposal, Membership, ProposalInvite
+from observation_portal.proposals.models import (
+    Semester, Proposal, Membership, ProposalInvite, ScienceCollaborationAllocation
+)
 
 
 class MembershipFilter(django_filters.FilterSet):
@@ -23,10 +25,13 @@ class ProposalFilter(django_filters.FilterSet):
     )
     active = django_filters.ChoiceFilter(choices=((False, 'Inactive'), (True, 'Active')), empty_label='All')
     tags = django_filters.BaseInFilter(method='filter_has_tag', label='Comma separated list of tags')
+    sca = django_filters.ModelChoiceFilter(
+        label='Science Collaboration Allocation', queryset=ScienceCollaborationAllocation.objects.all()
+    )
 
     class Meta:
         model = Proposal
-        fields = ('active', 'semester', 'id', 'tac_rank', 'tac_priority', 'public', 'title')
+        fields = ('active', 'semester', 'id', 'tac_rank', 'tac_priority', 'public', 'title', 'sca')
 
     def filter_has_tag(self, queryset, name, value):
         return queryset.filter(tags__overlap=value)
