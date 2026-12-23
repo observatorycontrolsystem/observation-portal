@@ -11,11 +11,17 @@ class MembershipFilter(django_filters.FilterSet):
     first_name = django_filters.CharFilter(field_name='user__first_name', lookup_expr='icontains', label='First name contains')
     last_name = django_filters.CharFilter(field_name='user__last_name', lookup_expr='icontains', label='Last name contains')
     username = django_filters.CharFilter(field_name='user__username', lookup_expr='icontains', label='UserId contains')
-    email = django_filters.CharFilter(field_name='user__email', lookup_expr='icontains', label='Email contains')
+    email = django_filters.CharFilter(field_name='user__email', lookup_expr='iexact', label='Email (case insensitive)')
+    first_name_exact = django_filters.CharFilter(field_name='user__first_name', lookup_expr='exact', label='First name exact')
+    last_name_exact = django_filters.CharFilter(field_name='user__last_name', lookup_expr='exact', label='Last name exact')
+    username_exact = django_filters.CharFilter(field_name='user__username', lookup_expr='exact', label='UserId exact')
 
     class Meta:
         model = Membership
-        fields = ('first_name', 'last_name', 'username', 'email', 'proposal', 'role')
+        fields = (
+            'first_name', 'last_name', 'username', 'email', 'first_name_exact', 'last_name_exact', 'username_exact',
+            'proposal', 'role'
+        )
 
 
 class ProposalFilter(django_filters.FilterSet):

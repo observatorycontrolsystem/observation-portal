@@ -1139,6 +1139,31 @@ class TestMembershipListApi(APITestCase):
         for membership in response.json()['results']:
             self.assertEqual(membership['proposal'], self.first_proposal.id)
 
+    def test_exact_filters_do_not_match_partial_values(self):
+        proposal = mixer.blend(Proposal)
+        user = blend_user(user_params={
+            'username': 'bob', 'first_name': 'Rob', 'last_name': 'Smith', 'email': 'bob@example.com',
+            'is_staff': False, 'is_superuser': False
+        })
+        similar_user = blend_user(user_params={
+            'username': 'bobby', 'first_name': 'Robert', 'last_name': 'Smithson', 'email': 'bob@example.com.au',
+            'is_staff': False, 'is_superuser': False
+        })
+        mixer.blend(Membership, user=user, role=Membership.PI, proposal=proposal)
+        mixer.blend(Membership, user=similar_user, role=Membership.CI, proposal=proposal)
+        self.client.force_login(user)
+        for field, value in [('first_name', 'Rob'), ('last_name', 'Smith'), ('username', 'bob')]:
+            response = self.client.get(reverse('api:memberships-list') + f'?proposal={proposal.id}&{field}={value}')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(len(response.json()['results']), 2)
+            response = self.client.get(reverse('api:memberships-list') + f'?proposal={proposal.id}&{field}_exact={value}')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual([membership['username'] for membership in response.json()['results']], ['bob'])
+        # Email is matched exactly but case insensitively
+        response = self.client.get(reverse('api:memberships-list') + f'?proposal={proposal.id}&email=BOB@Example.com')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([membership['username'] for membership in response.json()['results']], ['bob'])
+
     def test_order_memberships_by_role_then_username(self):
         proposal = mixer.blend(Proposal)
         users = {
