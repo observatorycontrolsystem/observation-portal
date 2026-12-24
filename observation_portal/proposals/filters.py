@@ -2,7 +2,9 @@ import django_filters
 from django.utils import timezone
 from dateutil.parser import parse
 
-from observation_portal.proposals.models import Semester, Proposal, Membership, ProposalInvite
+from observation_portal.proposals.models import (
+    Semester, Proposal, Membership, ProposalInvite, ScienceCollaborationAllocation
+)
 
 
 class MembershipFilter(django_filters.FilterSet):
@@ -10,10 +12,16 @@ class MembershipFilter(django_filters.FilterSet):
     last_name = django_filters.CharFilter(field_name='user__last_name', lookup_expr='icontains', label='Last name contains')
     username = django_filters.CharFilter(field_name='user__username', lookup_expr='icontains', label='UserId contains')
     email = django_filters.CharFilter(field_name='user__email', lookup_expr='icontains', label='Email contains')
+    first_name_exact = django_filters.CharFilter(field_name='user__first_name', lookup_expr='exact', label='First name exact')
+    last_name_exact = django_filters.CharFilter(field_name='user__last_name', lookup_expr='exact', label='Last name exact')
+    username_exact = django_filters.CharFilter(field_name='user__username', lookup_expr='exact', label='UserId exact')
 
     class Meta:
         model = Membership
-        fields = ('first_name', 'last_name', 'username', 'email', 'proposal', 'role')
+        fields = (
+            'first_name', 'last_name', 'username', 'email', 'first_name_exact', 'last_name_exact', 'username_exact',
+            'proposal', 'role'
+        )
 
 
 class ProposalFilter(django_filters.FilterSet):
@@ -23,10 +31,13 @@ class ProposalFilter(django_filters.FilterSet):
     )
     active = django_filters.ChoiceFilter(choices=((False, 'Inactive'), (True, 'Active')), empty_label='All')
     tags = django_filters.BaseInFilter(method='filter_has_tag', label='Comma separated list of tags')
+    sca = django_filters.ModelChoiceFilter(
+        label='Science Collaboration Allocation', queryset=ScienceCollaborationAllocation.objects.all()
+    )
 
     class Meta:
         model = Proposal
-        fields = ('active', 'semester', 'id', 'tac_rank', 'tac_priority', 'public', 'title')
+        fields = ('active', 'semester', 'id', 'tac_rank', 'tac_priority', 'public', 'title', 'sca')
 
     def filter_has_tag(self, queryset, name, value):
         return queryset.filter(tags__overlap=value)

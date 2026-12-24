@@ -11,6 +11,7 @@ from django.db.models import Q
 from django.conf import settings
 from rest_framework import status
 from rest_framework.serializers import ValidationError
+from rest_framework.exceptions import PermissionDenied
 from simple_history.utils import bulk_update_with_history
 
 from observation_portal.accounts.permissions import (
@@ -123,9 +124,11 @@ class ProposalViewSet(DetailAsDictMixin, ListAsDictMixin, viewsets.ReadOnlyModel
         request_serializer = self.get_request_serializer(data=request.data)
         if request_serializer.is_valid():
             time_limit_hours = request_serializer.validated_data['time_limit_hours']
+            # Any negative value means no time limit, which is stored as -1 seconds
+            time_limit = -1 if time_limit_hours < 0 else time_limit_hours * 3600
             memberships = list(proposal.membership_set.filter(role=Membership.CI))
             for membership in memberships:
-                membership.time_limit = time_limit_hours * 3600
+                membership.time_limit = time_limit
             bulk_update_with_history(memberships, Membership, ['time_limit'], default_user=request.user)
 
             response_serializer = self.get_response_serializer({'message': f'All CI time limits set to {time_limit_hours} hours'})
@@ -247,6 +250,9 @@ class MembershipViewSet(ListAsDictMixin, DetailAsDictMixin, mixins.CreateModelMi
     schema = ObservationPortalSchema(tags=['Proposals'])
     filter_backends = (DjangoFilterBackend, filters.OrderingFilter,)
     filterset_class = MembershipFilter
+    ordering_fields = (
+        'id', 'proposal', 'role', 'user', 'time_limit', 'user__username', 'user__email', 'user__last_name'
+    )
     serializer_class = import_string(settings.SERIALIZERS['proposals']['Membership'])
 
     def get_queryset(self):
@@ -288,7 +294,8 @@ class MembershipViewSet(ListAsDictMixin, DetailAsDictMixin, mixins.CreateModelMi
         request_serializer = self.get_request_serializer(data=request.data, context={'membership': membership})
         if request_serializer.is_valid():
             time_limit_hours = request_serializer.validated_data['time_limit_hours']
-            membership.time_limit = time_limit_hours * 3600
+            # Any negative value means no time limit, which is stored as -1 seconds
+            membership.time_limit = -1 if time_limit_hours < 0 else time_limit_hours * 3600
             membership.save()
             message = (
                 f'Time limit for {membership.user.first_name} {membership.user.last_name} set '
@@ -309,6 +316,8 @@ class MembershipViewSet(ListAsDictMixin, DetailAsDictMixin, mixins.CreateModelMi
             if not instance.proposal.membership_set.filter(role=Membership.PI).exclude(pk=instance.pk).exists():
                 raise ValidationError(_('The only Principal Investigator of a proposal cannot be removed'))
             instance.delete()
+        else:
+            raise PermissionDenied(_('Principal Investigators cannot remove a Principal Investigator from a proposal'))
 
     def get_request_serializer(self, *args, **kwargs):
         serializers = {'limit': import_string(settings.SERIALIZERS['proposals']['TimeLimit'])}
