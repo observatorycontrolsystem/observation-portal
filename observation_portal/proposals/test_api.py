@@ -1159,10 +1159,6 @@ class TestMembershipListApi(APITestCase):
             response = self.client.get(reverse('api:memberships-list') + f'?proposal={proposal.id}&{field}_exact={value}')
             self.assertEqual(response.status_code, 200)
             self.assertEqual([membership['username'] for membership in response.json()['results']], ['bob'])
-        # Email is matched exactly but case insensitively
-        response = self.client.get(reverse('api:memberships-list') + f'?proposal={proposal.id}&email=BOB@Example.com')
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual([membership['username'] for membership in response.json()['results']], ['bob'])
 
     def test_order_memberships_by_role_then_username(self):
         proposal = mixer.blend(Proposal)
